@@ -2,83 +2,72 @@
 // Tracks tab focus time and applies heat-based coloring
 
 const DEFAULT_SETTINGS = {
-  // Base color for heatmap (hue 0-360)
   baseHue: 30,
-  // Previous tab marker color (distinct from heatmap)
   previousHue: 200,
-  // Time thresholds in seconds for heat levels
   thresholds: [10, 30, 60, 180, 600],
-  // Max opacity for hottest tabs
   maxOpacity: 0.85,
-  // Whether to show heat trail (previous tab marker)
   showTrail: true,
-  // Whether coloring is enabled
   enabled: true,
 };
 
-// State
+const RESTRICTED_URLS = /^(chrome:\/\/|chrome-extension:\/\/|about:|edge:\/\/|brave:\/\/)/;
+
 let activeTabId = null;
 let activeWindowId = null;
 let lastActivated = Date.now();
-let tabData = {}; // { tabId: { totalTime, lastFocused, url, title } }
+let tabData = {};
 let previousTabId = null;
 
-// Initialize
 async function init() {
   const stored = await chrome.storage.local.get(['tabData', 'settings']);
   tabData = stored.tabData || {};
-  const settings = stored.settings || DEFAULT_SETTINGS;
 
-  // Clean up tabs that no longer exist
-  const tabs = await chrome.tabs.query({});
-  const activeIds = new Set(tabs.map(t => t.id));
-  for (const id of Object.keys(tabData)) {
-    if (!activeIds.has(parseInt(id))) {
-      delete tabData[id];
+  try {
+    const tabs = await chrome.tabs.query({});
+    const activeIds = new Set(tabs.map(t => t.id));
+    for (const id of Object.keys(tabData)) {
+      if (!activeIds.has(parseInt(id))) {
+        delete tabData[id];
+      }
     }
-  }
 
-  // Start tracking current active tab
-  const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (active) {
-    activeTabId = active.id;
-    activeWindowId = active.windowId;
-    lastActivated = Date.now();
-    ensureTabData(active);
-  }
+    const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (active) {
+      activeTabId = active.id;
+      activeWindowId = active.windowId;
+      lastActivated = Date.now();
+      ensureTabData(active);
+    }
 
-  await saveTabData();
-  await refreshAllTabColors();
+    await saveTabData();
+  } catch (e) {
+    // Init might fail during service worker startup
+  }
 }
 
 function ensureTabData(tab) {
+  if (!tab || !tab.id) return;
   if (!tabData[tab.id]) {
     tabData[tab.id] = {
       totalTime: 0,
       lastFocused: Date.now(),
       url: tab.url || '',
       title: tab.title || '',
-      favIconUrl: tab.favIconUrl || '',
     };
   }
-  tabData[tab.id].url = tab.url || tabData[tab.id].url;
-  tabData[tab.id].title = tab.title || tabData[tab.id].title;
-  tabData[tab.id].favIconUrl = tab.favIconUrl || tabData[tab.id].favIconUrl;
+  if (tab.url) tabData[tab.id].url = tab.url;
+  if (tab.title) tabData[tab.id].title = tab.title;
 }
 
-// Track time when switching tabs
 async function trackTime() {
-  if (activeTabId !== null) {
+  if (activeTabId !== null && tabData[activeTabId]) {
     const elapsed = (Date.now() - lastActivated) / 1000;
-    if (tabData[activeTabId]) {
-      tabData[activeTabId].totalTime += elapsed;
-      tabData[activeTabId].lastFocused = Date.now();
-    }
+    tabData[activeTabId].totalTime += elapsed;
+    tabData[activeTabId].lastFocused = Date.now();
   }
   lastActivated = Date.now();
 }
 
-// Calculate heat level (0-4) based on total time
 function getHeatLevel(totalTime, thresholds) {
   let level = 0;
   for (let i = 0; i < thresholds.length; i++) {
@@ -89,14 +78,12 @@ function getHeatLevel(totalTime, thresholds) {
   return Math.min(level, 4);
 }
 
-// Generate a colored favicon Data URL
 function generateHeatFavicon(baseHue, heatLevel, maxOpacity, isPrevious) {
-  const canvasSize = 32;
-  const circleRadius = 12;
-  const cx = canvasSize / 2;
-  const cy = canvasSize / 2;
+  const size = 32;
+  const r = 12;
+  const cx = size / 2;
+  const cy = size / 2;
 
-  // Calculate opacity based on heat level (0=cold, 4=hot)
   let opacity;
   if (heatLevel === 0) {
     opacity = 0.15;
@@ -104,228 +91,224 @@ function generateHeatFavicon(baseHue, heatLevel, maxOpacity, isPrevious) {
     opacity = 0.2 + (heatLevel / 4) * (maxOpacity - 0.2);
   }
 
-  // Use previous tab color if this is the previous tab
   const hue = isPrevious ? DEFAULT_SETTINGS.previousHue : baseHue;
 
-  // Generate SVG as data URL
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${canvasSize}" height="${canvasSize}" viewBox="0 0 ${canvasSize} ${canvasSize}">
-    <circle cx="${cx}" cy="${cy}" r="${circleRadius}" fill="hsl(${hue}, 80%, 55%)" opacity="${opacity}"/>
-    ${isPrevious ? `<circle cx="${cx}" cy="${cy}" r="${circleRadius - 3}" fill="none" stroke="hsl(${hue}, 90%, 70%)" stroke-width="1.5" opacity="0.9"/>` : ''}
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
+    <circle cx="${cx}" cy="${cy}" r="${r}" fill="hsl(${hue}, 80%, 55%)" opacity="${opacity}"/>
+    ${isPrevious ? `<circle cx="${cx}" cy="${cy}" r="${r - 3}" fill="none" stroke="hsl(${hue}, 90%, 70%)" stroke-width="1.5" opacity="0.9"/>` : ''}
   </svg>`;
 
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
 }
 
-// Apply color to a single tab
+function canInjectScript(tab) {
+  if (!tab || !tab.url) return false;
+  if (RESTRICTED_URLS.test(tab.url)) return false;
+  if (tab.url.startsWith('data:')) return false;
+  if (tab.url.startsWith('file:')) return false;
+  return true;
+}
+
 async function applyTabColor(tabId) {
-  const settings = await getSettings();
-  if (!settings.enabled) return;
-
-  const data = tabData[tabId];
-  if (!data) return;
-
-  const heatLevel = getHeatLevel(data.totalTime, settings.thresholds);
-  const isPrevious = settings.showTrail && tabId === previousTabId;
-  const faviconUrl = generateHeatFavicon(
-    settings.baseHue,
-    heatLevel,
-    settings.maxOpacity,
-    isPrevious
-  );
-
   try {
-    await chrome.tabs.captureVisibleTab(null, { format: 'png' }, () => {
-      // Ignore errors from captureVisibleTab
+    const settings = await getSettings();
+    if (!settings.enabled) return;
+
+    const data = tabData[tabId];
+    if (!data) return;
+
+    const tab = await chrome.tabs.get(tabId);
+    if (!canInjectScript(tab)) return;
+
+    const heatLevel = getHeatLevel(data.totalTime, settings.thresholds);
+    const isPrevious = settings.showTrail && tabId === previousTabId;
+    const faviconUrl = generateHeatFavicon(
+      settings.baseHue,
+      heatLevel,
+      settings.maxOpacity,
+      isPrevious
+    );
+
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (url) => {
+        const existing = document.getElementById('tab-heatmap-favicon');
+        if (existing) existing.remove();
+        const link = document.createElement('link');
+        link.id = 'tab-heatmap-favicon';
+        link.rel = 'icon';
+        link.type = 'image/svg+xml';
+        link.href = url;
+        document.head.appendChild(link);
+      },
+      args: [faviconUrl],
     });
   } catch (e) {
-    // captureVisibleTab can fail, that's ok
-  }
-
-  // Set the favicon
-  try {
-    await chrome.tabs.executeScript(tabId, {
-      code: `
-        (function() {
-          const existing = document.getElementById('tab-heatmap-favicon');
-          if (existing) existing.remove();
-          const link = document.createElement('link');
-          link.id = 'tab-heatmap-favicon';
-          link.rel = 'icon';
-          link.type = 'image/svg+xml';
-          link.href = '${faviconUrl}';
-          document.head.appendChild(link);
-        })();
-      `,
-    });
-  } catch (e) {
-    // Script injection can fail on chrome:// pages, that's ok
+    // Silently ignore - tab may have navigated, closed, or be restricted
   }
 }
 
-// Refresh all visible tab colors
 async function refreshAllTabColors() {
-  const settings = await getSettings();
-  if (!settings.enabled) return;
+  try {
+    const settings = await getSettings();
+    if (!settings.enabled) return;
 
-  const tabs = await chrome.tabs.query({});
-  for (const tab of tabs) {
-    if (tab.url && !tab.url.startsWith('chrome://') && !tab.url.startsWith('chrome-extension://')) {
-      await applyTabColor(tab.id);
+    const tabs = await chrome.tabs.query({});
+    for (const tab of tabs) {
+      if (canInjectScript(tab)) {
+        await applyTabColor(tab.id);
+      }
     }
+  } catch (e) {
+    // Refresh might fail during service worker lifecycle
   }
 }
 
-// Get settings from storage
 async function getSettings() {
   const { settings } = await chrome.storage.local.get('settings');
   return settings || DEFAULT_SETTINGS;
 }
 
-// Save tab data to storage
 async function saveTabData() {
-  await chrome.storage.local.set({ tabData });
+  try {
+    await chrome.storage.local.set({ tabData });
+  } catch (e) {
+    // Storage might fail if quota exceeded
+  }
 }
 
-// Event Listeners
-
-// Tab activated (clicked/switched to)
+// Tab activated
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
-  await trackTime();
-
-  const previousTabIdOld = activeTabId;
-  activeTabId = activeInfo.tabId;
-  activeWindowId = activeInfo.windowId;
-
-  // Set previous tab marker
-  if (previousTabIdOld && previousTabIdOld !== activeTabId) {
-    previousTabId = previousTabIdOld;
-    await applyTabColor(previousTabId);
-  }
-
-  // Ensure we have data for the new active tab
   try {
+    await trackTime();
+
+    const prevTabId = activeTabId;
+    activeTabId = activeInfo.tabId;
+    activeWindowId = activeInfo.windowId;
+
+    if (prevTabId && prevTabId !== activeTabId) {
+      previousTabId = prevTabId;
+      await applyTabColor(prevTabId);
+    }
+
     const tab = await chrome.tabs.get(activeInfo.tabId);
     ensureTabData(tab);
     await applyTabColor(activeInfo.tabId);
+    await saveTabData();
   } catch (e) {
-    // Tab might not exist anymore
+    // Tab might not exist
   }
-
-  await saveTabData();
 });
 
 // Window focus changed
 chrome.windows.onFocusChanged.addListener(async (windowId) => {
-  await trackTime();
+  try {
+    await trackTime();
 
-  if (windowId === chrome.windows.WINDOW_ID_NONE) {
-    // Browser lost focus
-    activeTabId = null;
-    activeWindowId = null;
-    return;
+    if (windowId === chrome.windows.WINDOW_ID_NONE) {
+      activeTabId = null;
+      activeWindowId = null;
+      return;
+    }
+
+    activeWindowId = windowId;
+
+    const [active] = await chrome.tabs.query({ active: true, windowId });
+    if (active) {
+      activeTabId = active.id;
+      ensureTabData(active);
+      await applyTabColor(active.id);
+    }
+
+    await saveTabData();
+  } catch (e) {
+    // Window might not exist
   }
-
-  activeWindowId = windowId;
-
-  // Find the active tab in the newly focused window
-  const [active] = await chrome.tabs.query({ active: true, windowId });
-  if (active) {
-    activeTabId = active.id;
-    ensureTabData(active);
-    await applyTabColor(active.id);
-  }
-
-  await saveTabData();
 });
 
-// Tab updated (URL changed, loaded, etc.)
+// Tab updated
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (changeInfo.url || changeInfo.favIconUrl) {
-    ensureTabData(tab);
-    await saveTabData();
-  }
+  try {
+    if (changeInfo.url || changeInfo.title) {
+      ensureTabData(tab);
+      await saveTabData();
+    }
 
-  if (changeInfo.status === 'complete') {
-    await applyTabColor(tabId);
+    if (changeInfo.status === 'complete') {
+      await applyTabColor(tabId);
+    }
+  } catch (e) {
+    // Tab update handling failed
   }
 });
 
 // Tab removed
 chrome.tabs.onRemoved.addListener(async (tabId) => {
-  delete tabData[tabId];
-  if (tabId === activeTabId) {
-    activeTabId = null;
+  try {
+    delete tabData[tabId];
+    if (tabId === activeTabId) activeTabId = null;
+    if (tabId === previousTabId) previousTabId = null;
+    await saveTabData();
+  } catch (e) {
+    // Cleanup failed
   }
-  if (tabId === previousTabId) {
-    previousTabId = null;
-  }
-  await saveTabData();
 });
 
-// Periodic save and refresh (every 5 seconds)
+// Periodic save (every 10 seconds, no forced refresh)
 setInterval(async () => {
   await trackTime();
   await saveTabData();
-  await refreshAllTabColors();
-}, 5000);
+}, 10000);
 
-// Message handler for popup communication
-chrome.runtime.onMessage.addListener(async (message, sender, sendResponse) => {
-  if (message.type === 'GET_STATS') {
-    const tabs = await chrome.tabs.query({});
-    let totalTime = 0;
-    let hotTabs = 0;
-    const settings = await getSettings();
+// Message handler
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  (async () => {
+    try {
+      if (message.type === 'GET_STATS') {
+        const tabs = await chrome.tabs.query({});
+        let totalTime = 0;
+        let hotTabs = 0;
+        const settings = await getSettings();
 
-    for (const tab of tabs) {
-      const data = tabData[tab.id];
-      if (data) {
-        totalTime += data.totalTime;
-        const level = getHeatLevel(data.totalTime, settings.thresholds);
-        if (level >= 3) hotTabs++;
+        for (const tab of tabs) {
+          const data = tabData[tab.id];
+          if (data) {
+            totalTime += data.totalTime;
+            const level = getHeatLevel(data.totalTime, settings.thresholds);
+            if (level >= 3) hotTabs++;
+          }
+        }
+
+        sendResponse({
+          totalTabs: tabs.length,
+          totalTime: Math.round(totalTime),
+          hotTabs,
+          activeTabId,
+          previousTabId,
+        });
+      } else if (message.type === 'UPDATE_SETTINGS') {
+        await chrome.storage.local.set({ settings: message.settings });
+        await refreshAllTabColors();
+        sendResponse({ ok: true });
+      } else if (message.type === 'GET_SETTINGS') {
+        const settings = await getSettings();
+        sendResponse({ settings });
+      } else if (message.type === 'RESET_DATA') {
+        tabData = {};
+        previousTabId = null;
+        await saveTabData();
+        await refreshAllTabColors();
+        sendResponse({ ok: true });
       }
+    } catch (e) {
+      sendResponse({ error: e.message });
     }
-
-    sendResponse({
-      totalTabs: tabs.length,
-      totalTime: Math.round(totalTime),
-      hotTabs,
-      activeTabId,
-      previousTabId,
-    });
-  }
-
-  if (message.type === 'UPDATE_SETTINGS') {
-    await chrome.storage.local.set({ settings: message.settings });
-    await refreshAllTabColors();
-    sendResponse({ ok: true });
-  }
-
-  if (message.type === 'GET_SETTINGS') {
-    const settings = await getSettings();
-    sendResponse({ settings });
-  }
-
-  if (message.type === 'RESET_DATA') {
-    tabData = {};
-    previousTabId = null;
-    await saveTabData();
-    await refreshAllTabColors();
-    sendResponse({ ok: true });
-  }
-
-  return true; // Keep message channel open for async response
+  })();
+  return true;
 });
 
-// Initialize on install
-chrome.runtime.onInstalled.addListener(() => {
-  init();
-});
+// Init on install and startup
+chrome.runtime.onInstalled.addListener(() => init());
+chrome.runtime.onStartup.addListener(() => init());
 
-// Initialize on startup
-chrome.runtime.onStartup.addListener(() => {
-  init();
-});
-
-// Start
 init();
