@@ -1,4 +1,4 @@
-// Tab Heatmap - Background Service Worker (v2)
+// Tab Heatmap - Background Service Worker (v3)
 // Adds a visible heat bar at the top of each tab
 
 const DEFAULT_SETTINGS = {
@@ -72,9 +72,19 @@ function canInject(tab) {
   return !RESTRICTED.test(tab.url);
 }
 
-// Generate the injection script
-function buildInjectionScript(heatLevel, isPrevious, baseHue, previousHue, maxOpacity) {
-  // Calculate heat bar properties
+async function getSettings() {
+  const { settings } = await chrome.storage.local.get('settings');
+  return settings || DEFAULT_SETTINGS;
+}
+
+async function saveTabData() {
+  try {
+    await chrome.storage.local.set({ tabData });
+  } catch (e) {}
+}
+
+// Inject heat bar into a tab
+async function injectHeatBar(tabId, heatLevel, isPrevious, baseHue, previousHue, maxOpacity) {
   let heatOpacity, heatHeight, heatColor;
   if (heatLevel === 0) {
     heatOpacity = 0.2;
@@ -82,65 +92,41 @@ function buildInjectionScript(heatLevel, isPrevious, baseHue, previousHue, maxOp
     heatColor = `hsl(${baseHue}, 60%, 50%)`;
   } else {
     heatOpacity = 0.4 + (heatLevel / 4) * (maxOpacity - 0.4);
-    heatHeight = 3 + (heatLevel / 4) * 5; // 3px to 8px
+    heatHeight = 3 + (heatLevel / 4) * 5;
     heatColor = `hsl(${baseHue}, 80%, 55%)`;
   }
 
-  // If this is the previous tab, show trail instead
   const barColor = isPrevious ? `hsl(${previousHue}, 90%, 60%)` : heatColor;
   const barHeight = isPrevious ? 8 : heatHeight;
   const barOpacity = isPrevious ? 1.0 : heatOpacity;
-
-  // Progress fills based on heat level (0-4 mapped to 0-100%)
   const fillPercent = Math.min(100, (heatLevel / 4) * 100);
+  const fillWidth = isPrevious ? '100%' : fillPercent + '%';
+  const shadowSize = isPrevious ? '8px' : '4px';
 
-  return `
-    (function() {
-      // Remove existing bar
-      var existing = document.getElementById('tab-heatmap-bar');
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    func: (color, height, opacity, width, shadow) => {
+      const existing = document.getElementById('tab-heatmap-bar');
       if (existing) existing.remove();
 
-      // Create container
-      var bar = document.createElement('div');
+      const bar = document.createElement('div');
       bar.id = 'tab-heatmap-bar';
-      bar.style.cssText = `
-        position: fixed;
-        top: 0;
-        left: 0;
-        width: 100%;
-        height: ${barHeight}px;
-        z-index: 2147483647;
-        pointer-events: none;
-        background: transparent;
-      `;
+      bar.style.cssText = `position:fixed;top:0;left:0;width:100%;height:${height}px;z-index:2147483647;pointer-events:none;background:transparent;`;
 
-      // Create fill element
-      var fill = document.createElement('div');
-      fill.style.cssText = `
-        position: absolute;
-        top: 0;
-        left: 0;
-        height: 100%;
-        width: ${isPrevious ? '100%' : fillPercent + '%'};
-        background: ${barColor};
-        opacity: ${barOpacity};
-        transition: width 0.5s ease, background 0.3s ease;
-        box-shadow: 0 0 ${isPrevious ? '8' : '4'}px ${barColor};
-      `;
+      const fill = document.createElement('div');
+      fill.style.cssText = `position:absolute;top:0;left:0;height:100%;width:${width};background:${color};opacity:${opacity};transition:width 0.5s ease,background 0.3s ease;box-shadow:0 0 ${shadow} ${color};`;
 
       bar.appendChild(fill);
       document.body.appendChild(bar);
-    })();
-  `;
+    },
+    args: [barColor, barHeight, barOpacity, fillWidth, shadowSize],
+  }).catch(() => {});
 }
 
-// Build favicon injection script
-function buildFaviconScript(hue, heatLevel, maxOpacity, isPrevious) {
+// Inject favicon into a tab
+async function injectFavicon(tabId, hue, heatLevel, maxOpacity, isPrevious) {
   const size = 32;
   const r = 12;
-  const cx = size / 2;
-  const cy = size / 2;
-
   let opacity;
   if (heatLevel === 0) {
     opacity = 0.3;
@@ -148,25 +134,28 @@ function buildFaviconScript(hue, heatLevel, maxOpacity, isPrevious) {
     opacity = 0.4 + (heatLevel / 4) * (maxOpacity - 0.4);
   }
 
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
-    <circle cx="${cx}" cy="${cy}" r="${r}" fill="hsl(${hue}, 80%, 55%)" opacity="${opacity}"/>
-    ${isPrevious ? `<circle cx="${cx}" cy="${cy}" r="${r - 2}" fill="none" stroke="hsl(${hue}, 90%, 70%)" stroke-width="2" opacity="1"/>` : ''}
-  </svg>`;
+  let circle = `<circle cx="16" cy="16" r="${r}" fill="hsl(${hue}, 80%, 55%)" opacity="${opacity}"/>`;
+  if (isPrevious) {
+    circle += `<circle cx="16" cy="16" r="${r - 2}" fill="none" stroke="hsl(${hue}, 90%, 70%)" stroke-width="2" opacity="1"/>`;
+  }
 
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">${circle}</svg>`;
   const faviconUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
 
-  return `
-    (function() {
-      var existing = document.getElementById('tab-heatmap-favicon');
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    func: (url) => {
+      const existing = document.getElementById('tab-heatmap-favicon');
       if (existing) existing.remove();
-      var link = document.createElement('link');
+      const link = document.createElement('link');
       link.id = 'tab-heatmap-favicon';
       link.rel = 'icon';
       link.type = 'image/svg+xml';
-      link.href = '${faviconUrl}';
+      link.href = url;
       document.head.appendChild(link);
-    })();
-  `;
+    },
+    args: [faviconUrl],
+  }).catch(() => {});
 }
 
 async function applyTabVisuals(tabId) {
@@ -183,46 +172,10 @@ async function applyTabVisuals(tabId) {
     const heatLevel = getHeatLevel(data.totalTime, settings.thresholds);
     const isPrevious = settings.showTrail && tabId === previousTabId;
 
-    // Inject top bar
-    const barScript = buildInjectionScript(
-      heatLevel, isPrevious,
-      settings.baseHue, settings.previousHue, settings.maxOpacity
-    );
+    await injectHeatBar(tabId, heatLevel, isPrevious, settings.baseHue, settings.previousHue, settings.maxOpacity);
 
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: (code) => { eval(code); },
-      args: [barScript],
-    }).catch(() => {});
-
-    // Inject favicon
     const favHue = isPrevious ? settings.previousHue : settings.baseHue;
-    const favScript = buildFaviconScript(
-      favHue, heatLevel, settings.maxOpacity, isPrevious
-    );
-
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: (code) => { eval(code); },
-      args: [favScript],
-    }).catch(() => {});
-  } catch (e) {}
-}
-
-async function removeTabVisuals(tabId) {
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!canInject(tab)) return;
-
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: () => {
-        var bar = document.getElementById('tab-heatmap-bar');
-        if (bar) bar.remove();
-        var fav = document.getElementById('tab-heatmap-favicon');
-        if (fav) fav.remove();
-      },
-    }).catch(() => {});
+    await injectFavicon(tabId, favHue, heatLevel, settings.maxOpacity, isPrevious);
   } catch (e) {}
 }
 
@@ -237,17 +190,6 @@ async function refreshAllVisuals() {
   } catch (e) {}
 }
 
-async function getSettings() {
-  const { settings } = await chrome.storage.local.get('settings');
-  return settings || DEFAULT_SETTINGS;
-}
-
-async function saveTabData() {
-  try {
-    await chrome.storage.local.set({ tabData });
-  } catch (e) {}
-}
-
 // Tab activated
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
   try {
@@ -257,18 +199,15 @@ chrome.tabs.onActivated.addListener(async (activeInfo) => {
     activeTabId = activeInfo.tabId;
     activeWindowId = activeInfo.windowId;
 
-    // Clear trail from old previous tab
     if (previousTabId && previousTabId !== activeTabId && previousTabId !== oldTabId) {
       await applyTabVisuals(previousTabId);
     }
 
-    // Set new previous tab (the tab we just left)
     if (oldTabId && oldTabId !== activeTabId) {
       previousTabId = oldTabId;
       await applyTabVisuals(oldTabId);
     }
 
-    // Update new active tab
     const tab = await chrome.tabs.get(activeInfo.tabId);
     ensureTabData(tab);
     await applyTabVisuals(activeInfo.tabId);
@@ -330,12 +269,10 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   } catch (e) {}
 });
 
-// Periodic refresh (every 5 seconds to update bars as time increases)
+// Periodic refresh every 5 seconds
 setInterval(async () => {
   await trackTime();
   await saveTabData();
-
-  // Refresh active tab visuals
   if (activeTabId) {
     await applyTabVisuals(activeTabId);
   }
