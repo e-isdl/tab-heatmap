@@ -1,5 +1,5 @@
-// Tab Heatmap - Background Service Worker (v4)
-// Shows heat level and trail on tab titles + top bar
+// Tab Heatmap - Background Service Worker (v5)
+// Shows heat level and trail on tab titles + top bar (no favicon changes)
 
 const DEFAULT_SETTINGS = {
   baseHue: 30,
@@ -12,7 +12,6 @@ const DEFAULT_SETTINGS = {
 
 const RESTRICTED = /^(chrome:\/\/|chrome-extension:\/\/|about:|edge:\/\/|brave:\/\/|data:|file:)/;
 
-// Emoji markers for heat levels
 const HEAT_MARKERS = ['', '\u{1F7E1}', '\u{1F7E0}', '\u{1F534}', '\u{1F525}'];
 const TRAIL_MARKER = '\u{1F535}';
 
@@ -94,13 +93,15 @@ async function saveTabData() {
   } catch (e) {}
 }
 
-// Update tab title with heat marker
+function stripMarkers(title) {
+  return title.replace(/^[\u{1F7E1}\u{1F7E0}\u{1F534}\u{1F525}\u{1F535} ]+/u, '').trim();
+}
+
 async function updateTabTitle(tabId, heatLevel, isTrail) {
   try {
     const tab = await chrome.tabs.get(tabId);
     const originalTitle = originalTitles[tabId] || tab.title || '';
-    // Strip existing markers
-    const baseTitle = originalTitle.replace(/^[\u{1F7E1}\u{1F7E0}\u{1F534}\u{1F525}\u{1F535} ]+/u, '').trim();
+    const baseTitle = stripMarkers(originalTitle);
 
     let marker = '';
     if (isTrail) {
@@ -121,7 +122,6 @@ async function updateTabTitle(tabId, heatLevel, isTrail) {
   } catch (e) {}
 }
 
-// Clear trail from a specific tab
 async function clearTrail(tabId) {
   try {
     const settings = await getSettings();
@@ -133,24 +133,16 @@ async function clearTrail(tabId) {
 
     const heatLevel = getHeatLevel(data.totalTime, settings.thresholds);
 
-    // Remove bar
     await chrome.scripting.executeScript({
       target: { tabId },
       func: () => { const el = document.getElementById('tab-heatmap-bar'); if (el) el.remove(); },
     }).catch(() => {});
 
-    // Reapply heat bar without trail
-    await injectHeatBar(tabId, heatLevel, false, settings.baseHue, settings.previousHue, settings.maxOpacity);
-
-    // Reapply favicon without trail
-    await injectFavicon(tabId, settings.baseHue, heatLevel, settings.maxOpacity, false);
-
-    // Update title without trail
+    await injectHeatBar(tabId, heatLevel, false, settings.baseHue, settings.maxOpacity);
     await updateTabTitle(tabId, heatLevel, false);
   } catch (e) {}
 }
 
-// Apply trail to a specific tab
 async function applyTrail(tabId) {
   try {
     const settings = await getSettings();
@@ -162,53 +154,36 @@ async function applyTrail(tabId) {
 
     const heatLevel = getHeatLevel(data.totalTime, settings.thresholds);
 
-    // Apply heat bar with trail
     await injectHeatBar(tabId, heatLevel, true, settings.baseHue, settings.previousHue, settings.maxOpacity);
-
-    // Apply favicon with trail
-    await injectFavicon(tabId, settings.previousHue, heatLevel, settings.maxOpacity, true);
-
-    // Update title with trail marker
     await updateTabTitle(tabId, heatLevel, true);
   } catch (e) {}
 }
 
-async function injectHeatBar(tabId, heatLevel, isPrevious, baseHue, previousHue, maxOpacity) {
-  let heatOpacity, heatHeight, heatColor;
+async function injectHeatBar(tabId, heatLevel, isPrevious, baseHue, maxOpacity) {
+  let heatHeight;
 
   if (heatLevel === 0) {
-    heatOpacity = 0.25;
     heatHeight = 4;
-    heatColor = `hsl(${baseHue}, 60%, 50%)`;
   } else if (heatLevel === 1) {
-    heatOpacity = 0.4;
     heatHeight = 6;
-    heatColor = `hsl(${baseHue}, 70%, 50%)`;
   } else if (heatLevel === 2) {
-    heatOpacity = 0.6;
     heatHeight = 8;
-    heatColor = `hsl(${baseHue}, 75%, 52%)`;
   } else if (heatLevel === 3) {
-    heatOpacity = 0.8;
     heatHeight = 10;
-    heatColor = `hsl(${baseHue}, 80%, 55%)`;
   } else {
-    heatOpacity = 1.0;
     heatHeight = 12;
-    heatColor = `hsl(${baseHue}, 85%, 55%)`;
   }
 
-  const barColor = isPrevious ? `hsl(${previousHue}, 95%, 55%)` : heatColor;
+  const barColor = isPrevious ? `hsl(210, 95%, 55%)` : `hsl(${baseHue}, 80%, 55%)`;
   const barHeight = isPrevious ? 10 : heatHeight;
-  const barOpacity = isPrevious ? 1.0 : heatOpacity;
   const fillPercent = Math.min(100, (heatLevel / 4) * 100);
   const fillWidth = isPrevious ? '100%' : fillPercent + '%';
   const shadowSize = isPrevious ? '10px' : '6px';
-  const glowColor = isPrevious ? `hsl(${previousHue}, 100%, 70%)` : `hsl(${baseHue}, 90%, 65%)`;
+  const glowColor = isPrevious ? `hsl(210, 100%, 70%)` : `hsl(${baseHue}, 90%, 65%)`;
 
   await chrome.scripting.executeScript({
     target: { tabId },
-    func: (color, height, opacity, width, shadow, glow) => {
+    func: (color, height, width, shadow, glow) => {
       const existing = document.getElementById('tab-heatmap-bar');
       if (existing) existing.remove();
 
@@ -217,7 +192,7 @@ async function injectHeatBar(tabId, heatLevel, isPrevious, baseHue, previousHue,
       bar.style.cssText = `position:fixed !important;top:0 !important;left:0 !important;width:100% !important;height:${height}px !important;z-index:2147483647 !important;pointer-events:none !important;background:transparent !important;border:none !important;margin:0 !important;padding:0 !important;`;
 
       const fill = document.createElement('div');
-      fill.style.cssText = `position:absolute !important;top:0 !important;left:0 !important;height:100% !important;width:${width} !important;background:${color} !important;opacity:${opacity} !important;box-shadow:0 0 ${shadow} ${glow}, 0 0 ${parseInt(shadow) + 4}px ${color} !important;border:none !important;margin:0 !important;padding:0 !important;`;
+      fill.style.cssText = `position:absolute !important;top:0 !important;left:0 !important;height:100% !important;width:${width} !important;background:${color} !important;opacity:1 !important;box-shadow:0 0 ${shadow} ${glow}, 0 0 ${parseInt(shadow) + 4}px ${color} !important;border:none !important;margin:0 !important;padding:0 !important;`;
 
       bar.appendChild(fill);
       if (document.body) {
@@ -226,42 +201,7 @@ async function injectHeatBar(tabId, heatLevel, isPrevious, baseHue, previousHue,
         document.addEventListener('DOMContentLoaded', () => document.body.appendChild(bar));
       }
     },
-    args: [barColor, barHeight, barOpacity, fillWidth, shadowSize, glowColor],
-  }).catch(() => {});
-}
-
-async function injectFavicon(tabId, hue, heatLevel, maxOpacity, isPrevious) {
-  const size = 32;
-  const r = 12;
-  let opacity;
-  if (heatLevel === 0) {
-    opacity = 0.4;
-  } else {
-    opacity = 0.5 + (heatLevel / 4) * (maxOpacity - 0.5);
-  }
-
-  let circle = `<circle cx="16" cy="16" r="${r}" fill="hsl(${hue}, 80%, 55%)" opacity="${opacity}"/>`;
-  if (isPrevious) {
-    circle += `<circle cx="16" cy="16" r="${r - 2}" fill="none" stroke="hsl(${hue}, 95%, 70%)" stroke-width="2.5" opacity="1"/>`;
-    circle += `<circle cx="16" cy="16" r="${r - 5}" fill="none" stroke="hsl(${hue}, 100%, 80%)" stroke-width="1" opacity="0.8"/>`;
-  }
-
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">${circle}</svg>`;
-  const faviconUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
-
-  await chrome.scripting.executeScript({
-    target: { tabId },
-    func: (url) => {
-      const existing = document.getElementById('tab-heatmap-favicon');
-      if (existing) existing.remove();
-      const link = document.createElement('link');
-      link.id = 'tab-heatmap-favicon';
-      link.rel = 'icon';
-      link.type = 'image/svg+xml';
-      link.href = url;
-      document.head.appendChild(link);
-    },
-    args: [faviconUrl],
+    args: [barColor, barHeight, fillWidth, shadowSize, glowColor],
   }).catch(() => {});
 }
 
@@ -290,11 +230,7 @@ async function refreshTabVisuals(tabId) {
     const heatLevel = getHeatLevel(data.totalTime, settings.thresholds);
     const isTrailTab = settings.showTrail && tabId === previousTabId;
 
-    await injectHeatBar(tabId, heatLevel, isTrailTab, settings.baseHue, settings.previousHue, settings.maxOpacity);
-
-    const favHue = isTrailTab ? settings.previousHue : settings.baseHue;
-    await injectFavicon(tabId, favHue, heatLevel, settings.maxOpacity, isTrailTab);
-
+    await injectHeatBar(tabId, heatLevel, isTrailTab, settings.baseHue, settings.maxOpacity);
     await updateTabTitle(tabId, heatLevel, isTrailTab);
   } catch (e) {}
 }
@@ -308,18 +244,15 @@ chrome.tabs.onActivated.addListener(async (activeInfo) => {
     activeTabId = activeInfo.tabId;
     activeWindowId = activeInfo.windowId;
 
-    // Clear trail from old previous tab
     if (previousTabId && previousTabId !== activeTabId) {
       await clearTrail(previousTabId);
     }
 
-    // Set new previous tab and apply trail
     if (oldTabId && oldTabId !== activeTabId) {
       previousTabId = oldTabId;
       await applyTrail(oldTabId);
     }
 
-    // Update new active tab
     const tab = await chrome.tabs.get(activeInfo.tabId);
     ensureTabData(tab);
     await refreshTabVisuals(activeInfo.tabId);
